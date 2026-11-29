@@ -60,3 +60,137 @@ func TestMemoryStoreClaimsPendingJobsOnceConcurrently(t *testing.T) {
 		t.Fatalf("claimed %d jobs; want %d", len(seen), jobCount)
 	}
 }
+
+func TestMemoryStoreRecoverExpiredUsesRetryLimit(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("retry", func(t *testing.T) {
+		s := NewMemoryStore()
+		j, err := job.NewJob("compute", map[string]any{"value": 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Create(ctx, j); err != nil {
+			t.Fatal(err)
+		}
+
+		claimed, claimedOK, err := s.ClaimPending(ctx, "worker-a", time.Minute)
+		if err != nil || !claimedOK {
+			t.Fatalf("ClaimPending() = claimed %v, err %v", claimedOK, err)
+		}
+		expired := time.Now().UTC().Add(-time.Second)
+		claimed.LeaseUntil = &expired
+		if _, err := s.UpdateStatus(ctx, claimed, claimed.LeaseOwner); err != nil {
+			t.Fatal(err)
+		}
+
+		recovered, err := s.RecoverExpired(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(recovered) != 1 {
+			t.Fatalf("recovered %d jobs; want 1", len(recovered))
+		}
+		if recovered[0].Status != job.StatusPending {
+			t.Fatalf("status = %q; want %q", recovered[0].Status, job.StatusPending)
+		}
+		if recovered[0].NextRetryAt == nil {
+			t.Fatal("retry time must be set")
+		}
+	})
+
+	t.Run("dead letter", func(t *testing.T) {
+		s := NewMemoryStore()
+		j, err := job.NewJob("compute", map[string]any{"value": 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		j.MaxAttempts = 1
+		if _, err := s.Create(ctx, j); err != nil {
+			t.Fatal(err)
+		}
+
+		claimed, claimedOK, err := s.ClaimPending(ctx, "worker-a", time.Minute)
+		if err != nil || !claimedOK {
+			t.Fatalf("ClaimPending() = claimed %v, err %v", claimedOK, err)
+		}
+		expired := time.Now().UTC().Add(-time.Second)
+		claimed.LeaseUntil = &expired
+		if _, err := s.UpdateStatus(ctx, claimed, claimed.LeaseOwner); err != nil {
+			t.Fatal(err)
+		}
+
+		recovered, err := s.RecoverExpired(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(recovered) != 1 {
+			t.Fatalf("recovered %d jobs; want 1", len(recovered))
+		}
+		if recovered[0].Status != job.StatusDeadLetter {
+			t.Fatalf("status = %q; want %q", recovered[0].Status, job.StatusDeadLetter)
+		}
+		if recovered[0].NextRetryAt != nil {
+			t.Fatal("dead-lettered job must not have a retry time")
+		}
+	})
+}
+
+func TestMemoryStoreRejectsStatusUpdateFromPreviousLeaseOwner(t *testing.T) {
+	ctx := context.Background()
+	s := NewMemoryStore()
+	j, err := job.NewJob("compute", map[string]any{"value": 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Create(ctx, j); err != nil {
+		t.Fatal(err)
+	}
+
+	staleClaim, claimed, err := s.ClaimPending(ctx, "worker-a", time.Minute)
+	if err != nil || !claimed {
+		t.Fatalf("ClaimPending(worker-a) = claimed %v, err %v", claimed, err)
+	}
+	expired := time.Now().UTC().Add(-time.Second)
+	staleClaim.LeaseUntil = &expired
+	if _, err := s.UpdateStatus(ctx, staleClaim, staleClaim.LeaseOwner); err != nil {
+		t.Fatal(err)
+	}
+
+	recovered, err := s.RecoverExpired(ctx)
+	if err != nil || len(recovered) != 1 {
+		t.Fatalf("RecoverExpired() returned %d jobs, err %v", len(recovered), err)
+	}
+
+	service := job.NewService(s)
+	if _, err := service.MarkFailed(ctx, staleClaim, "late failure"); err == nil {
+		t.Fatal("stale worker update should be rejected after recovery")
+	}
+	current, err := s.GetByID(ctx, j.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.Status != job.StatusPending {
+		t.Fatalf("stale update changed recovered job status to %q", current.Status)
+	}
+
+	recovered[0].NextRetryAt = nil
+	if _, err := s.UpdateStatus(ctx, recovered[0], ""); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, claimed, err = s.ClaimPending(ctx, "worker-b", time.Minute); err != nil || !claimed {
+		t.Fatalf("ClaimPending(worker-b) = claimed %v, err %v", claimed, err)
+	}
+	if _, err := service.MarkFailed(ctx, staleClaim, "late failure"); err == nil {
+		t.Fatal("stale worker update should be rejected")
+	}
+
+	current, err = s.GetByID(ctx, j.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.Status != job.StatusRunning || current.LeaseOwner != "worker-b" {
+		t.Fatalf("stale update changed current job: status=%q lease_owner=%q", current.Status, current.LeaseOwner)
+	}
+}

@@ -38,4 +38,4 @@ go run ./cmd/goflow
 
 The application loads `GOFLOW_DSN` from `.env` in the current directory. Existing process environment variables take precedence. The application listens on `:8080` by default. If `GOFLOW_DSN` is unset, it uses in-memory storage.
 
-Workers claim pending jobs from the store every 500 ms. PostgreSQL claims are atomic, so concurrent workers skip rows already claimed by another worker. API and workers still run in the same process. Jobs left in `running` after a worker crash are not recovered yet; lease-based recovery is a follow-up.
+Workers claim pending jobs from the store every 500 ms. PostgreSQL claims are atomic, so concurrent workers skip rows already claimed by another worker. Each claim has a 30-second lease, renewed every 10 seconds. Expired leases are recovered on the polling cycle; jobs are retried with exponential backoff and moved to `dead_letter` after three attempts. API and workers still run in the same process.

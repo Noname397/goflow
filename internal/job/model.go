@@ -12,10 +12,10 @@ import (
 type JobStatus string
 
 const (
-	StatusPending JobStatus = "pending"
-	StatusRunning JobStatus = "running"
-	StatusSuccess JobStatus = "succeeded"
-	StatusFailed  JobStatus = "failed"
+	StatusPending    JobStatus = "pending"
+	StatusRunning    JobStatus = "running"
+	StatusSuccess    JobStatus = "succeeded"
+	StatusFailed     JobStatus = "failed"
 	StatusDeadLetter JobStatus = "dead_letter"
 )
 
@@ -55,11 +55,11 @@ func NewJob(jobType string, payload map[string]any) (Job, error) {
 	}
 
 	return Job{
-		ID:        newID(),
-		Type:      jobType,
-		Payload:   payload,
-		Status:    StatusPending,
-		CreatedAt: time.Now().UTC(),
+		ID:          newID(),
+		Type:        jobType,
+		Payload:     payload,
+		Status:      StatusPending,
+		CreatedAt:   time.Now().UTC(),
 		MaxAttempts: 3,
 	}, nil
 }
