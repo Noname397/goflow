@@ -16,6 +16,7 @@ const (
 	StatusRunning JobStatus = "running"
 	StatusSuccess JobStatus = "succeeded"
 	StatusFailed  JobStatus = "failed"
+	StatusDeadLetter JobStatus = "dead_letter"
 )
 
 // Job represents a queued workload.
@@ -29,6 +30,12 @@ type Job struct {
 	CreatedAt    time.Time      `json:"created_at"`
 	StartedAt    *time.Time     `json:"started_at,omitempty"`
 	CompletedAt  *time.Time     `json:"completed_at,omitempty"`
+	LeaseOwner   string         `json:"lease_owner,omitempty"`
+	LeaseUntil   *time.Time     `json:"lease_until,omitempty"`
+	AttemptCount int            `json:"attempt_count"`
+	MaxAttempts  int            `json:"max_attempts"`
+	LastError    string         `json:"last_error,omitempty"`
+	NextRetryAt  *time.Time     `json:"next_retry_at,omitempty"`
 }
 
 // NewJob validates and creates a job instance.
@@ -53,6 +60,7 @@ func NewJob(jobType string, payload map[string]any) (Job, error) {
 		Payload:   payload,
 		Status:    StatusPending,
 		CreatedAt: time.Now().UTC(),
+		MaxAttempts: 3,
 	}, nil
 }
 

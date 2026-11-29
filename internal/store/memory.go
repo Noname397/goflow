@@ -59,21 +59,39 @@ func (s *MemoryStore) List(ctx context.Context, status ...job.JobStatus) ([]job.
 func (s *MemoryStore) UpdateStatus(ctx context.Context, j job.Job) (job.Job, error) {
     s.mu.Lock()
     defer s.mu.Unlock()
-    if _, ok := s.jobs[j.ID]; !ok {
+    current, ok := s.jobs[j.ID]
+    if !ok {
         return job.Job{}, fmt.Errorf("job %s not found", j.ID)
+    }
+    if current.Status == job.StatusRunning && j.LeaseOwner != "" && current.LeaseOwner != j.LeaseOwner {
+        return job.Job{}, fmt.Errorf("job %s lease is owned by %s", j.ID, current.LeaseOwner)
+    }
+    if j.Status != job.StatusRunning {
+        j.LeaseOwner = ""
+        j.LeaseUntil = nil
     }
     s.jobs[j.ID] = j
     return j, nil
 }
 
-func (s *MemoryStore) ClaimPending(ctx context.Context) (job.Job, bool, error) {
+func (s *MemoryStore) ClaimPending(ctx context.Context, leaseOwner string, leaseDuration time.Duration) (job.Job, bool, error) {
     s.mu.Lock()
     defer s.mu.Unlock()
+    if leaseOwner == "" {
+        return job.Job{}, false, fmt.Errorf("lease owner is required")
+    }
+    if leaseDuration <= 0 {
+        leaseDuration = 30 * time.Second
+    }
 
     var candidate job.Job
     found := false
+    now := time.Now().UTC()
     for _, current := range s.jobs {
         if current.Status != job.StatusPending {
+            continue
+        }
+        if current.NextRetryAt != nil && current.NextRetryAt.After(now) {
             continue
         }
         if !found || current.CreatedAt.Before(candidate.CreatedAt) {
@@ -85,26 +103,58 @@ func (s *MemoryStore) ClaimPending(ctx context.Context) (job.Job, bool, error) {
         return job.Job{}, false, nil
     }
 
-    now := time.Now().UTC()
     candidate.Status = job.StatusRunning
     candidate.StartedAt = &now
+    candidate.LeaseOwner = leaseOwner
+    candidate.AttemptCount++
+    leaseUntil := now.Add(leaseDuration)
+    candidate.LeaseUntil = &leaseUntil
+    candidate.NextRetryAt = nil
     s.jobs[candidate.ID] = candidate
     return candidate, true, nil
 }
 
-func (s *MemoryStore) RecoverPending(ctx context.Context) ([]job.Job, error) {
-    s.mu.RLock()
-    defer s.mu.RUnlock()
-    var pending []job.Job
+func (s *MemoryStore) RenewLease(ctx context.Context, j job.Job, leaseDuration time.Duration) (job.Job, error) {
+    s.mu.Lock()
+    defer s.mu.Unlock()
+    current, ok := s.jobs[j.ID]
+    if !ok {
+        return job.Job{}, fmt.Errorf("job %s not found", j.ID)
+    }
+    if current.Status != job.StatusRunning || current.LeaseOwner != j.LeaseOwner {
+        return job.Job{}, fmt.Errorf("job %s lease is not owned by %s", j.ID, j.LeaseOwner)
+    }
+    if leaseDuration <= 0 {
+        leaseDuration = 30 * time.Second
+    }
+    leaseUntil := time.Now().UTC().Add(leaseDuration)
+    current.LeaseUntil = &leaseUntil
+    s.jobs[j.ID] = current
+    return current, nil
+}
+
+func (s *MemoryStore) RecoverExpired(ctx context.Context) ([]job.Job, error) {
+    s.mu.Lock()
+    defer s.mu.Unlock()
+    var recovered []job.Job
+    now := time.Now().UTC()
     for _, j := range s.jobs {
-        if j.Status == job.StatusPending {
-            pending = append(pending, j)
+        if j.Status == job.StatusRunning && j.LeaseUntil != nil && !j.LeaseUntil.After(now) {
+            j.Status = job.StatusPending
+            j.StartedAt = nil
+            j.LeaseOwner = ""
+            j.LeaseUntil = nil
+            j.LastError = "lease expired"
+            j.ErrorMessage = "lease expired"
+            j.NextRetryAt = &now
+            s.jobs[j.ID] = j
+            recovered = append(recovered, j)
         }
     }
-    sort.Slice(pending, func(i, j int) bool {
-        return pending[i].CreatedAt.After(pending[j].CreatedAt)
+    sort.Slice(recovered, func(i, j int) bool {
+        return recovered[i].CreatedAt.After(recovered[j].CreatedAt)
     })
-    return pending, nil
+    return recovered, nil
 }
 
 func matchesStatus(current job.JobStatus, wanted []job.JobStatus) bool {

@@ -20,7 +20,7 @@ func TestRunPollingProcessesClaimedJob(t *testing.T) {
 	defer cancel()
 	done := make(chan struct{})
 	go func() {
-		RunPolling(ctx, 2, time.Millisecond, service.ClaimPending, func(ctx context.Context, claimed job.Job) (job.Job, error) {
+		RunPolling(ctx, 2, time.Millisecond, service.ClaimPending, service.RenewLease, service.RecoverExpired, func(ctx context.Context, claimed job.Job) (job.Job, error) {
 			completed, err := job.Execute(ctx, claimed)
 			if err != nil {
 				return service.MarkFailed(ctx, claimed, err.Error())

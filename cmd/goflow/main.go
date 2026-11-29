@@ -43,7 +43,7 @@ func main() {
 	pollingDone := make(chan struct{})
 	go func() {
 		defer close(pollingDone)
-		worker.RunPolling(ctx, workerCount(), 500*time.Millisecond, s.ClaimPending, func(ctx context.Context, j job.Job) (job.Job, error) {
+		worker.RunPolling(ctx, workerCount(), 500*time.Millisecond, s.ClaimPending, s.RenewLease, s.RecoverExpired, func(ctx context.Context, j job.Job) (job.Job, error) {
 			nextJob, err := job.Execute(ctx, j)
 			if err != nil {
 				return s.MarkFailed(ctx, j, err.Error())

@@ -15,8 +15,9 @@ type JobStore interface {
     GetByID(ctx context.Context, id string) (Job, error)
     List(ctx context.Context, status ...JobStatus) ([]Job, error)
     UpdateStatus(ctx context.Context, job Job) (Job, error)
-    ClaimPending(ctx context.Context) (Job, bool, error)
-    RecoverPending(ctx context.Context) ([]Job, error)
+    ClaimPending(ctx context.Context, leaseOwner string, leaseDuration time.Duration) (Job, bool, error)
+    RenewLease(ctx context.Context, job Job, leaseDuration time.Duration) (Job, error)
+    RecoverExpired(ctx context.Context) ([]Job, error)
 }
 
 // Service manages job validation, execution, and persistence.
@@ -65,24 +66,34 @@ func (s *Service) List(ctx context.Context, status ...JobStatus) ([]Job, error) 
     return s.store.List(ctx, status...)
 }
 
-func (s *Service) RecoverPending(ctx context.Context) ([]Job, error) {
+func (s *Service) RecoverExpired(ctx context.Context) ([]Job, error) {
     if s == nil {
         return nil, errors.New("job service is nil")
     }
     if s.store == nil {
         return nil, nil
     }
-    return s.store.RecoverPending(ctx)
+    return s.store.RecoverExpired(ctx)
 }
 
-func (s *Service) ClaimPending(ctx context.Context) (Job, bool, error) {
+func (s *Service) ClaimPending(ctx context.Context, leaseOwner string, leaseDuration time.Duration) (Job, bool, error) {
     if s == nil {
         return Job{}, false, errors.New("job service is nil")
     }
     if s.store == nil {
         return Job{}, false, errors.New("job store is nil")
     }
-    return s.store.ClaimPending(ctx)
+    return s.store.ClaimPending(ctx, leaseOwner, leaseDuration)
+}
+
+func (s *Service) RenewLease(ctx context.Context, job Job, leaseDuration time.Duration) (Job, error) {
+    if s == nil {
+        return Job{}, errors.New("job service is nil")
+    }
+    if s.store == nil {
+        return Job{}, errors.New("job store is nil")
+    }
+    return s.store.RenewLease(ctx, job, leaseDuration)
 }
 
 func (s *Service) MarkRunning(ctx context.Context, job Job) (Job, error) {
@@ -119,10 +130,20 @@ func (s *Service) MarkFailed(ctx context.Context, job Job, errMsg string) (Job, 
     if s == nil {
         return Job{}, errors.New("job service is nil")
     }
-    job.Status = StatusFailed
     job.ErrorMessage = errMsg
+    job.LastError = errMsg
     now := time.Now().UTC()
     job.CompletedAt = &now
+
+    if job.AttemptCount < job.MaxAttempts {
+        job.Status = StatusPending
+        retryIn := time.Second * time.Duration(1<<min(job.AttemptCount-1, 4))
+        retryAt := now.Add(retryIn)
+        job.NextRetryAt = &retryAt
+    } else {
+        job.Status = StatusDeadLetter
+        job.NextRetryAt = nil
+    }
     if s.store == nil {
         return job, nil
     }
