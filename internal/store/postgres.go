@@ -1,239 +1,329 @@
 package store
 
 import (
-    "context"
-    "database/sql"
-    "encoding/json"
-    "fmt"
-    "strings"
-    "time"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
 
-    _ "github.com/lib/pq"
-    "goflow/internal/job"
+	"goflow/internal/job"
+
+	_ "github.com/lib/pq"
 )
 
 // PostgresStore persists jobs in PostgreSQL.
 type PostgresStore struct {
-    db *sql.DB
+	db *sql.DB
 }
 
 func OpenPostgres(ctx context.Context, dsn string) (*PostgresStore, error) {
-    if strings.TrimSpace(dsn) == "" {
-        return nil, fmt.Errorf("postgres DSN is required")
-    }
-    db, err := sql.Open("postgres", dsn)
-    if err != nil {
-        return nil, err
-    }
-    if err := db.PingContext(ctx); err != nil {
-        _ = db.Close()
-        return nil, err
-    }
-    return &PostgresStore{db: db}, nil
+	if strings.TrimSpace(dsn) == "" {
+		return nil, fmt.Errorf("postgres DSN is required")
+	}
+	db, err := sql.Open("postgres", dsn)
+	if err != nil {
+		return nil, err
+	}
+	if err := db.PingContext(ctx); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return &PostgresStore{db: db}, nil
 }
 
 func (s *PostgresStore) Create(ctx context.Context, j job.Job) (job.Job, error) {
-    if s == nil || s.db == nil {
-        return j, nil
-    }
-    query := `INSERT INTO jobs (id, type, payload, status, result, error_message, created_at, started_at, completed_at)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`
-    _, err := s.db.ExecContext(ctx, query,
-        j.ID, j.Type, payloadToJSON(j.Payload), j.Status, resultToJSON(j.Result), j.ErrorMessage, j.CreatedAt.UTC(), nilTime(j.StartedAt), nilTime(j.CompletedAt),
-    )
-    if err != nil {
-        return job.Job{}, err
-    }
-    return j, nil
+	if s == nil || s.db == nil {
+		return j, nil
+	}
+	_, err := s.db.ExecContext(ctx, createJobQuery,
+		j.ID, j.Type, payloadToJSON(j.Payload), j.Status, resultToJSON(j.Result), j.ErrorMessage, j.CreatedAt.UTC(), nilTime(j.StartedAt), nilTime(j.CompletedAt),
+		j.LeaseOwner, nilTime(j.LeaseUntil), j.AttemptCount, j.MaxAttempts, j.LastError, nilTime(j.NextRetryAt),
+	)
+	if err != nil {
+		return job.Job{}, err
+	}
+	return j, nil
 }
 
 func (s *PostgresStore) GetByID(ctx context.Context, id string) (job.Job, error) {
-    if s == nil || s.db == nil {
-        return job.Job{}, fmt.Errorf("job %s not found", id)
-    }
-    query := `SELECT id, type, payload, status, result, error_message, created_at, started_at, completed_at FROM jobs WHERE id = $1`
-    row := s.db.QueryRowContext(ctx, query, id)
-    var j job.Job
-    var payload []byte
-    var result []byte
-    var createdAt, startedAt, completedAt sql.NullTime
-    if err := row.Scan(&j.ID, &j.Type, &payload, &j.Status, &result, &j.ErrorMessage, &createdAt, &startedAt, &completedAt); err != nil {
-        return job.Job{}, err
-    }
-    j.Payload = parsePayload(payload)
-    j.Result = parseResult(result)
-    if createdAt.Valid {
-        j.CreatedAt = createdAt.Time
-    }
-    if startedAt.Valid {
-        ts := startedAt.Time
-        j.StartedAt = &ts
-    }
-    if completedAt.Valid {
-        ts := completedAt.Time
-        j.CompletedAt = &ts
-    }
-    return j, nil
+	if s == nil || s.db == nil {
+		return job.Job{}, fmt.Errorf("job %s not found", id)
+	}
+	row := s.db.QueryRowContext(ctx, getJobByIDQuery, id)
+	return scanJob(row)
 }
 
 func (s *PostgresStore) List(ctx context.Context, status ...job.JobStatus) ([]job.Job, error) {
-    if s == nil || s.db == nil {
-        return nil, nil
-    }
-    query := `SELECT id, type, payload, status, result, error_message, created_at, started_at, completed_at FROM jobs`
-    if len(status) > 0 && status[0] != "" {
-        query += ` WHERE status = $1`
-    }
-    query += ` ORDER BY created_at DESC`
-
-    var rows *sql.Rows
-    var err error
-    if len(status) > 0 && status[0] != "" {
-        rows, err = s.db.QueryContext(ctx, query, string(status[0]))
-    } else {
-        rows, err = s.db.QueryContext(ctx, query)
-    }
-    if err != nil {
-        return nil, err
-    }
-    defer rows.Close()
-
-    var jobs []job.Job
-    for rows.Next() {
-        var j job.Job
-        var payload, result []byte
-        var createdAt, startedAt, completedAt sql.NullTime
-        if err := rows.Scan(&j.ID, &j.Type, &payload, &j.Status, &result, &j.ErrorMessage, &createdAt, &startedAt, &completedAt); err != nil {
-            return nil, err
-        }
-        j.Payload = parsePayload(payload)
-        j.Result = parseResult(result)
-        if createdAt.Valid {
-            j.CreatedAt = createdAt.Time
-        }
-        if startedAt.Valid {
-            ts := startedAt.Time
-            j.StartedAt = &ts
-        }
-        if completedAt.Valid {
-            ts := completedAt.Time
-            j.CompletedAt = &ts
-        }
-        jobs = append(jobs, j)
-    }
-    return jobs, rows.Err()
+	if s == nil || s.db == nil {
+		return nil, nil
+	}
+	if len(status) > 0 && status[0] != "" {
+		rows, err := s.db.QueryContext(ctx, listJobsByStatusQuery, string(status[0]))
+		if err != nil {
+			return nil, err
+		}
+		return scanJobs(rows)
+	}
+	rows, err := s.db.QueryContext(ctx, listJobsQuery)
+	if err != nil {
+		return nil, err
+	}
+	return scanJobs(rows)
 }
 
-func (s *PostgresStore) UpdateStatus(ctx context.Context, j job.Job) (job.Job, error) {
-    if s == nil || s.db == nil {
-        return j, nil
-    }
-    query := `UPDATE jobs SET status = $1, result = $2, error_message = $3, started_at = $4, completed_at = $5 WHERE id = $6`
-    _, err := s.db.ExecContext(ctx, query,
-        j.Status,
-        resultToJSON(j.Result),
-        j.ErrorMessage,
-        nilTime(j.StartedAt),
-        nilTime(j.CompletedAt),
-        j.ID,
-    )
-    if err != nil {
-        return job.Job{}, err
-    }
-    return j, nil
+func scanJobs(rows *sql.Rows) ([]job.Job, error) {
+	defer rows.Close()
+
+	var jobs []job.Job
+	for rows.Next() {
+		j, err := scanJob(rows)
+		if err != nil {
+			return nil, err
+		}
+		jobs = append(jobs, j)
+	}
+	return jobs, rows.Err()
 }
 
-func (s *PostgresStore) RecoverPending(ctx context.Context) ([]job.Job, error) {
-    if s == nil || s.db == nil {
-        return nil, nil
-    }
-    rows, err := s.db.QueryContext(ctx, `SELECT id, type, payload, status, result, error_message, created_at, started_at, completed_at FROM jobs WHERE status = 'pending' ORDER BY created_at DESC`)
-    if err != nil {
-        return nil, err
-    }
-    defer rows.Close()
+type rowScanner interface {
+	Scan(dest ...any) error
+}
 
-    var all []job.Job
-    for rows.Next() {
-        var j job.Job
-        var payload, result []byte
-        var createdAt, startedAt, completedAt sql.NullTime
-        if err := rows.Scan(&j.ID, &j.Type, &payload, &j.Status, &result, &j.ErrorMessage, &createdAt, &startedAt, &completedAt); err != nil {
-            return nil, err
-        }
-        j.Payload = parsePayload(payload)
-        j.Result = parseResult(result)
-        if createdAt.Valid {
-            j.CreatedAt = createdAt.Time
-        }
-        if startedAt.Valid {
-            ts := startedAt.Time
-            j.StartedAt = &ts
-        }
-        if completedAt.Valid {
-            ts := completedAt.Time
-            j.CompletedAt = &ts
-        }
-        all = append(all, j)
-    }
-    return all, rows.Err()
+func scanJob(row rowScanner, extra ...any) (job.Job, error) {
+	var j job.Job
+	var payload, result []byte
+	var createdAt, startedAt, completedAt, leaseUntil, nextRetryAt sql.NullTime
+	dest := []any{
+		&j.ID, &j.Type, &payload, &j.Status, &result, &j.ErrorMessage,
+		&createdAt, &startedAt, &completedAt, &j.LeaseOwner, &leaseUntil,
+		&j.AttemptCount, &j.MaxAttempts, &j.LastError, &nextRetryAt,
+	}
+	dest = append(dest, extra...)
+	if err := row.Scan(dest...); err != nil {
+		return job.Job{}, err
+	}
+	j.Payload = parsePayload(payload)
+	j.Result = parseResult(result)
+	if createdAt.Valid {
+		j.CreatedAt = createdAt.Time
+	}
+	j.StartedAt = nullableTimePointer(startedAt)
+	j.CompletedAt = nullableTimePointer(completedAt)
+	j.LeaseUntil = nullableTimePointer(leaseUntil)
+	j.NextRetryAt = nullableTimePointer(nextRetryAt)
+	return j, nil
+}
+
+func (s *PostgresStore) UpdateStatus(ctx context.Context, j job.Job, expectedLeaseOwner string) (job.Job, error) {
+	if s == nil || s.db == nil {
+		return j, nil
+	}
+	result, err := s.db.ExecContext(ctx, updateJobStatusQuery, statusUpdateArgs(j, expectedLeaseOwner, false)...)
+	if err != nil {
+		return job.Job{}, err
+	}
+	if err := requireStatusUpdate(result, j, expectedLeaseOwner); err != nil {
+		return job.Job{}, err
+	}
+	return j, nil
+}
+
+func statusUpdateArgs(j job.Job, leaseOwner string, allowExpiredLease bool) []any {
+	return []any{
+		j.Status,
+		resultToJSON(j.Result),
+		j.ErrorMessage,
+		nilTime(j.StartedAt),
+		nilTime(j.CompletedAt),
+		j.AttemptCount,
+		j.MaxAttempts,
+		j.LastError,
+		nilTime(j.NextRetryAt),
+		j.ID,
+		leaseOwner,
+		j.LeaseOwner,
+		nilTime(j.LeaseUntil),
+		allowExpiredLease,
+	}
+}
+
+func requireStatusUpdate(result sql.Result, j job.Job, leaseOwner string) error {
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return fmt.Errorf("job %s lease is no longer owned by %s", j.ID, leaseOwner)
+	}
+	return nil
+}
+
+func (s *PostgresStore) ClaimPending(ctx context.Context, leaseOwner string, leaseDuration time.Duration) (job.Job, bool, error) {
+	if s == nil || s.db == nil {
+		return job.Job{}, false, fmt.Errorf("postgres store is unavailable")
+	}
+	if leaseOwner == "" {
+		return job.Job{}, false, fmt.Errorf("lease owner is required")
+	}
+	if leaseDuration <= 0 {
+		leaseDuration = 30 * time.Second
+	}
+
+	j, err := scanJob(s.db.QueryRowContext(ctx, claimPendingJobQuery, leaseOwner, leaseDuration.String()))
+	if err == sql.ErrNoRows {
+		return job.Job{}, false, nil
+	}
+	if err != nil {
+		return job.Job{}, false, err
+	}
+	return j, true, nil
+}
+
+func (s *PostgresStore) RenewLease(ctx context.Context, j job.Job, leaseDuration time.Duration) (job.Job, error) {
+	if s == nil || s.db == nil {
+		return job.Job{}, fmt.Errorf("postgres store is unavailable")
+	}
+	if leaseDuration <= 0 {
+		leaseDuration = 30 * time.Second
+	}
+	var leaseUntil sql.NullTime
+	err := s.db.QueryRowContext(ctx, renewJobLeaseQuery, leaseDuration.String(), j.ID, j.LeaseOwner).Scan(&leaseUntil)
+	if err == sql.ErrNoRows {
+		return job.Job{}, fmt.Errorf("job %s lease is no longer owned by %s", j.ID, j.LeaseOwner)
+	}
+	if err != nil {
+		return job.Job{}, err
+	}
+	if leaseUntil.Valid {
+		ts := leaseUntil.Time
+		j.LeaseUntil = &ts
+	}
+	return j, nil
+}
+
+func (s *PostgresStore) RecoverExpired(ctx context.Context) ([]job.Job, error) {
+	if s == nil || s.db == nil {
+		return nil, nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.QueryContext(ctx, recoverExpiredJobsQuery)
+	if err != nil {
+		return nil, err
+	}
+
+	type expiredJob struct {
+		job        job.Job
+		leaseOwner string
+	}
+	var expired []expiredJob
+	for rows.Next() {
+		var now time.Time
+		j, err := scanJob(rows, &now)
+		if err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		owner := j.LeaseOwner
+		expired = append(expired, expiredJob{
+			job:        j.AfterLeaseExpiry(now.UTC()),
+			leaseOwner: owner,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+
+	recovered := make([]job.Job, 0, len(expired))
+	for _, item := range expired {
+		result, err := tx.ExecContext(ctx, updateJobStatusQuery, statusUpdateArgs(item.job, item.leaseOwner, true)...)
+		if err != nil {
+			return nil, err
+		}
+		if err := requireStatusUpdate(result, item.job, item.leaseOwner); err != nil {
+			return nil, err
+		}
+		recovered = append(recovered, item.job)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return recovered, nil
 }
 
 func (s *PostgresStore) Close() error {
-    if s == nil || s.db == nil {
-        return nil
-    }
-    return s.db.Close()
+	if s == nil || s.db == nil {
+		return nil
+	}
+	return s.db.Close()
 }
 
 func payloadToJSON(v any) []byte {
-    if v == nil {
-        return []byte("{}")
-    }
-    b, _ := MarshalJSON(v)
-    return b
+	if v == nil {
+		return []byte("{}")
+	}
+	b, _ := MarshalJSON(v)
+	return b
 }
 
 func resultToJSON(v any) any {
-    if v == nil {
-        return nil
-    }
-    b, _ := MarshalJSON(v)
-    return b
+	if v == nil {
+		return nil
+	}
+	b, _ := MarshalJSON(v)
+	return b
 }
 
 func parsePayload(raw []byte) map[string]any {
-    if len(raw) == 0 {
-        return map[string]any{}
-    }
-    var out map[string]any
-    if err := json.Unmarshal(raw, &out); err != nil {
-        return map[string]any{}
-    }
-    if out == nil {
-        return map[string]any{}
-    }
-    return out
+	if len(raw) == 0 {
+		return map[string]any{}
+	}
+	var out map[string]any
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return map[string]any{}
+	}
+	if out == nil {
+		return map[string]any{}
+	}
+	return out
 }
 
 func parseResult(raw []byte) any {
-    if len(raw) == 0 {
-        return nil
-    }
-    var out any
-    if err := json.Unmarshal(raw, &out); err != nil {
-        return nil
-    }
-    return out
+	if len(raw) == 0 {
+		return nil
+	}
+	var out any
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil
+	}
+	return out
 }
 
 func nilTime(t *time.Time) any {
-    if t == nil {
-        return nil
-    }
-    return t.UTC()
+	if t == nil {
+		return nil
+	}
+	return t.UTC()
+}
+
+func nullableTimePointer(t sql.NullTime) *time.Time {
+	if !t.Valid {
+		return nil
+	}
+	value := t.Time
+	return &value
 }
 
 func MarshalJSON(v any) ([]byte, error) {
-    return json.Marshal(v)
+	return json.Marshal(v)
 }
