@@ -2,11 +2,16 @@ package store
 
 import (
 	"context"
+	"errors"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"goflow/internal/job"
+
+	"github.com/joho/godotenv"
 )
 
 func TestMemoryStorePersistsJobs(t *testing.T) {
@@ -45,9 +50,16 @@ func TestMemoryStorePersistsJobs(t *testing.T) {
 }
 
 func TestPostgresRejectsStatusUpdateWithExpiredLeaseBeforeRecovery(t *testing.T) {
-	dsn := os.Getenv("GOFLOW_TEST_DATABASE_URL")
+	env, err := godotenv.Read(filepath.Join("..", "..", ".env.test"))
+	if errors.Is(err, os.ErrNotExist) {
+		t.Skip(".env.test is not present")
+	}
+	if err != nil {
+		t.Fatalf("read .env.test: %v", err)
+	}
+	dsn := strings.TrimSpace(env["GOFLOW_TEST_DATABASE_URL"])
 	if dsn == "" {
-		t.Skip("GOFLOW_TEST_DATABASE_URL is not set")
+		t.Fatal(".env.test must define GOFLOW_TEST_DATABASE_URL")
 	}
 
 	ctx := context.Background()
