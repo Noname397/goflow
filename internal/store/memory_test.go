@@ -78,11 +78,7 @@ func TestMemoryStoreRecoverExpiredUsesRetryLimit(t *testing.T) {
 		if err != nil || !claimedOK {
 			t.Fatalf("ClaimPending() = claimed %v, err %v", claimedOK, err)
 		}
-		expired := time.Now().UTC().Add(-time.Second)
-		claimed.LeaseUntil = &expired
-		if _, err := s.UpdateStatus(ctx, claimed, claimed.LeaseOwner); err != nil {
-			t.Fatal(err)
-		}
+		setMemoryLeaseUntil(s, claimed.ID, time.Now().UTC().Add(-time.Second))
 
 		recovered, err := s.RecoverExpired(ctx)
 		if err != nil {
@@ -114,11 +110,7 @@ func TestMemoryStoreRecoverExpiredUsesRetryLimit(t *testing.T) {
 		if err != nil || !claimedOK {
 			t.Fatalf("ClaimPending() = claimed %v, err %v", claimedOK, err)
 		}
-		expired := time.Now().UTC().Add(-time.Second)
-		claimed.LeaseUntil = &expired
-		if _, err := s.UpdateStatus(ctx, claimed, claimed.LeaseOwner); err != nil {
-			t.Fatal(err)
-		}
+		setMemoryLeaseUntil(s, claimed.ID, time.Now().UTC().Add(-time.Second))
 
 		recovered, err := s.RecoverExpired(ctx)
 		if err != nil {
@@ -151,11 +143,7 @@ func TestMemoryStoreRejectsStatusUpdateFromPreviousLeaseOwner(t *testing.T) {
 	if err != nil || !claimed {
 		t.Fatalf("ClaimPending(worker-a) = claimed %v, err %v", claimed, err)
 	}
-	expired := time.Now().UTC().Add(-time.Second)
-	staleClaim.LeaseUntil = &expired
-	if _, err := s.UpdateStatus(ctx, staleClaim, staleClaim.LeaseOwner); err != nil {
-		t.Fatal(err)
-	}
+	setMemoryLeaseUntil(s, staleClaim.ID, time.Now().UTC().Add(-time.Second))
 
 	recovered, err := s.RecoverExpired(ctx)
 	if err != nil || len(recovered) != 1 {
@@ -193,4 +181,42 @@ func TestMemoryStoreRejectsStatusUpdateFromPreviousLeaseOwner(t *testing.T) {
 	if current.Status != job.StatusRunning || current.LeaseOwner != "worker-b" {
 		t.Fatalf("stale update changed current job: status=%q lease_owner=%q", current.Status, current.LeaseOwner)
 	}
+}
+
+func TestMemoryStoreRejectsStatusUpdateWithExpiredLeaseBeforeRecovery(t *testing.T) {
+	ctx := context.Background()
+	s := NewMemoryStore()
+	j, err := job.NewJob("compute", map[string]any{"value": 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Create(ctx, j); err != nil {
+		t.Fatal(err)
+	}
+
+	claimed, ok, err := s.ClaimPending(ctx, "worker-a", time.Minute)
+	if err != nil || !ok {
+		t.Fatalf("ClaimPending() = claimed %v, err %v", ok, err)
+	}
+	setMemoryLeaseUntil(s, claimed.ID, time.Now().UTC().Add(-time.Second))
+
+	claimed.Status = job.StatusSuccess
+	if _, err := s.UpdateStatus(ctx, claimed, claimed.LeaseOwner); err == nil {
+		t.Fatal("status update with expired lease should be rejected before recovery")
+	}
+	current, err := s.GetByID(ctx, j.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.Status != job.StatusRunning {
+		t.Fatalf("stale update changed job status to %q; want %q", current.Status, job.StatusRunning)
+	}
+}
+
+func setMemoryLeaseUntil(s *MemoryStore, id string, leaseUntil time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	current := s.jobs[id]
+	current.LeaseUntil = &leaseUntil
+	s.jobs[id] = current
 }

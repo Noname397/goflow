@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"os"
 	"testing"
 	"time"
 
@@ -14,6 +15,7 @@ func TestMemoryStorePersistsJobs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	if _, err = store.Create(context.Background(), j); err != nil {
 		t.Fatal(err)
 	}
@@ -39,5 +41,54 @@ func TestMemoryStorePersistsJobs(t *testing.T) {
 	}
 	if len(listed) != 1 {
 		t.Fatalf("expected one running job, got %d", len(listed))
+	}
+}
+
+func TestPostgresRejectsStatusUpdateWithExpiredLeaseBeforeRecovery(t *testing.T) {
+	dsn := os.Getenv("GOFLOW_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("GOFLOW_TEST_DATABASE_URL is not set")
+	}
+
+	ctx := context.Background()
+	store, err := OpenPostgres(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	j, err := job.NewJob("compute", map[string]any{"value": 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Create(ctx, j); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if _, err := store.db.ExecContext(ctx, `DELETE FROM jobs WHERE id = $1`, j.ID); err != nil {
+			t.Errorf("delete test job: %v", err)
+		}
+	}()
+
+	claimed, ok, err := store.ClaimPending(ctx, "test-worker", time.Minute)
+	if err != nil || !ok {
+		t.Fatalf("ClaimPending() = claimed %v, err %v", ok, err)
+	}
+	if _, err := store.db.ExecContext(ctx,
+		`UPDATE jobs SET lease_until = NOW() - INTERVAL '1 second' WHERE id = $1`, j.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	service := job.NewService(store)
+	if _, err := service.MarkSucceeded(ctx, claimed, map[string]any{"value": 1}); err == nil {
+		t.Fatal("status update with expired lease should be rejected before recovery")
+	}
+
+	current, err := store.GetByID(ctx, j.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.Status != job.StatusRunning || current.LeaseOwner != claimed.LeaseOwner {
+		t.Fatalf("stale update changed job: status=%q lease_owner=%q", current.Status, current.LeaseOwner)
 	}
 }

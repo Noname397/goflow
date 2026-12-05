@@ -120,7 +120,7 @@ func (s *PostgresStore) UpdateStatus(ctx context.Context, j job.Job, expectedLea
 	if s == nil || s.db == nil {
 		return j, nil
 	}
-	result, err := s.db.ExecContext(ctx, updateJobStatusQuery, statusUpdateArgs(j, expectedLeaseOwner)...)
+	result, err := s.db.ExecContext(ctx, updateJobStatusQuery, statusUpdateArgs(j, expectedLeaseOwner, false)...)
 	if err != nil {
 		return job.Job{}, err
 	}
@@ -130,7 +130,7 @@ func (s *PostgresStore) UpdateStatus(ctx context.Context, j job.Job, expectedLea
 	return j, nil
 }
 
-func statusUpdateArgs(j job.Job, leaseOwner string) []any {
+func statusUpdateArgs(j job.Job, leaseOwner string, allowExpiredLease bool) []any {
 	return []any{
 		j.Status,
 		resultToJSON(j.Result),
@@ -145,6 +145,7 @@ func statusUpdateArgs(j job.Job, leaseOwner string) []any {
 		leaseOwner,
 		j.LeaseOwner,
 		nilTime(j.LeaseUntil),
+		allowExpiredLease,
 	}
 }
 
@@ -245,7 +246,7 @@ func (s *PostgresStore) RecoverExpired(ctx context.Context) ([]job.Job, error) {
 
 	recovered := make([]job.Job, 0, len(expired))
 	for _, item := range expired {
-		result, err := tx.ExecContext(ctx, updateJobStatusQuery, statusUpdateArgs(item.job, item.leaseOwner)...)
+		result, err := tx.ExecContext(ctx, updateJobStatusQuery, statusUpdateArgs(item.job, item.leaseOwner, true)...)
 		if err != nil {
 			return nil, err
 		}

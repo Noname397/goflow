@@ -36,7 +36,7 @@ const updateJobStatusQuery = `
         lease_until = $13
     WHERE id = $10
         AND (
-            (status = 'running' AND lease_owner = $11)
+            (status = 'running' AND lease_owner = $11 AND ($14 OR lease_until > NOW()))
             OR (status != 'running' AND $11 = '')
         )`
 

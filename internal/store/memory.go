@@ -67,6 +67,9 @@ func (s *MemoryStore) UpdateStatus(ctx context.Context, j job.Job, expectedLease
 		if current.LeaseOwner != expectedLeaseOwner {
 			return job.Job{}, fmt.Errorf("job %s lease is owned by %s", j.ID, current.LeaseOwner)
 		}
+		if current.LeaseUntil == nil || !current.LeaseUntil.After(time.Now().UTC()) {
+			return job.Job{}, fmt.Errorf("job %s lease has expired", j.ID)
+		}
 	} else if expectedLeaseOwner != "" {
 		return job.Job{}, fmt.Errorf("job %s is no longer running under lease %s", j.ID, expectedLeaseOwner)
 	}
