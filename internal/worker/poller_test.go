@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -47,4 +48,50 @@ func TestRunPollingProcessesClaimedJob(t *testing.T) {
 	if got.Status != job.StatusSuccess {
 		t.Fatalf("job status = %q; want %q", got.Status, job.StatusSuccess)
 	}
+}
+
+// Two RunPolling calls stand in for two containers: each has workers 0 and 1,
+// and every worker must claim under a different lease owner.
+func TestRunPollingUsesUniqueLeaseOwners(t *testing.T) {
+	const workersPerInstance = 2
+	const instances = 2
+
+	var mu sync.Mutex
+	owners := map[string]bool{}
+	allSeen := make(chan struct{})
+	claim := func(ctx context.Context, owner string, _ time.Duration) (job.Job, bool, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if !owners[owner] {
+			owners[owner] = true
+			if len(owners) == workersPerInstance*instances {
+				close(allSeen)
+			}
+		}
+		return job.Job{}, false, nil
+	}
+	renew := func(context.Context, job.Job, time.Duration) (job.Job, error) { return job.Job{}, nil }
+	recoverExpired := func(context.Context) ([]job.Job, error) { return nil, nil }
+	handler := func(context.Context, job.Job) (job.Job, error) { return job.Job{}, nil }
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var wg sync.WaitGroup
+	for i := 0; i < instances; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			RunPolling(ctx, workersPerInstance, time.Millisecond, claim, renew, recoverExpired, handler)
+		}()
+	}
+
+	select {
+	case <-allSeen:
+	case <-time.After(2 * time.Second):
+		mu.Lock()
+		t.Errorf("saw %d distinct lease owners, want %d: %v", len(owners), workersPerInstance*instances, owners)
+		mu.Unlock()
+	}
+	cancel()
+	wg.Wait()
 }

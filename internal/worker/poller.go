@@ -8,6 +8,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
+
 	"goflow/internal/job"
 )
 
@@ -44,20 +46,32 @@ func RunPolling(ctx context.Context, workerCount int, pollInterval time.Duration
 		}
 	}()
 
+	instance := newInstanceID()
 	var wg sync.WaitGroup
 	for i := 0; i < workerCount; i++ {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
-			runPollingWorker(ctx, id, pollInterval, claim, renew, handler)
+			runPollingWorker(ctx, instance, id, pollInterval, claim, renew, handler)
 		}(i)
 	}
 	wg.Wait()
 }
 
-func runPollingWorker(ctx context.Context, id int, pollInterval time.Duration, claim LeaseClaimFunc, renew RenewLeaseFunc, handler Handler) {
+// newInstanceID returns "<hostname>-<uuid>", unique for every RunPolling call.
+// The process ID is not enough: in containers GoFlow runs as PID 1, so it
+// repeats across containers and across restarts of the same container.
+func newInstanceID() string {
+	hostname, err := os.Hostname()
+	if err != nil || hostname == "" {
+		hostname = "goflow"
+	}
+	return fmt.Sprintf("%s-%s", hostname, uuid.NewString())
+}
+
+func runPollingWorker(ctx context.Context, instance string, id int, pollInterval time.Duration, claim LeaseClaimFunc, renew RenewLeaseFunc, handler Handler) {
 	const leaseDuration = 30 * time.Second
-	leaseOwner := fmt.Sprintf("goflow-%d-%d", os.Getpid(), id)
+	leaseOwner := fmt.Sprintf("%s-%d", instance, id)
 	for {
 		if ctx.Err() != nil {
 			return
