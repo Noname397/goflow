@@ -5,6 +5,7 @@ services:
       POSTGRES_DB: goflow
       POSTGRES_USER: goflow
       POSTGRES_PASSWORD: goflow
+      POSTGRES_TEST_DB: goflow-test
     ports:
       - "5432:5432"
     volumes:
