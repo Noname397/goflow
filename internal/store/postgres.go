@@ -31,6 +31,10 @@ func OpenPostgres(ctx context.Context, dsn string) (*PostgresStore, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	if err := migrate(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	return &PostgresStore{db: db}, nil
 }
 

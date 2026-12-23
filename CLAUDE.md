@@ -34,7 +34,7 @@ Lint config: [.golangci.yml](.golangci.yml) (golangci-lint v2). It runs gofmt wi
   - `poller.go`: `RunPolling`, the production worker loop.
   - `pool.go`: a channel-based `Pool` that only its test uses; production code doesn't use it.
 - [internal/api/handler.go](internal/api/handler.go): a hand-rolled router on `http.Handler` (no mux library). Routes are `GET /health`, `POST /jobs`, `GET /jobs[?status=]`, and `GET /jobs/{id}`. The optional `processor` argument runs a job synchronously on submit; only tests use it.
-- [migrations/001_create_jobs.sql](migrations/001_create_jobs.sql): idempotent schema (`CREATE ... IF NOT EXISTS` and `ADD COLUMN IF NOT EXISTS`). Nothing applies migrations automatically; apply them by hand with `psql`.
+- [migrations/](migrations/): `*.sql` files embedded by `embed.go` (`migrations.FS`). `OpenPostgres` calls `migrate` ([internal/store/postgres_migrate.go](internal/store/postgres_migrate.go)), which applies every file in name order, in one transaction, under `pg_advisory_xact_lock`. There is no version table: every file runs on every startup, so each must stay idempotent (`IF NOT EXISTS`, `ADD COLUMN IF NOT EXISTS`, drop-then-add for constraints).
 
 ## Job lifecycle and concurrency model
 
@@ -59,7 +59,7 @@ This is the core of the project; keep both stores consistent with it.
 - Store methods take and return `job.Job` by value. Transitions are pure functions on a value receiver that take `now` as a parameter, so tests can be deterministic.
 - `Service` and `PostgresStore` methods guard against nil receivers and nil stores. Keep that pattern in new methods.
 - Times are stored and compared in UTC. In Postgres, use `NOW()` for lease and claim times rather than Go time.
-- When you add a column, update in step: the `Job` struct, the migration, every SELECT/RETURNING column list in `postgres_queries.go`, `scanJob`'s destination order, and `createJobQuery` / `statusUpdateArgs` (positional `$n` params).
+- When you add a column, update in step: the `Job` struct, a migration (a new numbered, idempotent file in `migrations/`), every SELECT/RETURNING column list in `postgres_queries.go`, `scanJob`'s destination order, and `createJobQuery` / `statusUpdateArgs` (positional `$n` params).
 - When you add a job type, update both `NewJob` (validation) and `Execute` (dispatch).
 - Lint excludes `errcheck` in `_test.go`, and revive's `exported`/`package-comments` rules are off.
 
@@ -72,6 +72,6 @@ This is the core of the project; keep both stores consistent with it.
 
 ## Known discrepancies
 
-- [compose.yaml](compose.yaml) creates only the `goflow` database, with no tables. `POSTGRES_TEST_DB` is set but nothing reads it. Create `goflow-test` and apply the migration to both databases by hand, as the README describes.
+- [compose.yaml](compose.yaml) mounts [docker/initdb/](docker/initdb/), which creates `goflow-test`, but Postgres only runs it when the `postgres_data` volume is new. Older volumes need `CREATE DATABASE "goflow-test"` once by hand. Tables come from GoFlow's startup migration in both databases.
 - The [Dockerfile](Dockerfile) build image is `golang:1.27.3-alpine3.24`, while `go.mod` says `go 1.22`.
 - The README's Architecture and Limitations sections describe the lifecycle and fencing. Update them when that behavior changes.

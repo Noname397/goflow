@@ -96,30 +96,29 @@ GoFlow listens on `:8080`.
    docker compose up -d postgres
    ```
 
-   This creates the `goflow` database, but no tables.
+   This creates the `goflow` database, plus `goflow-test` for the integration tests. Neither has tables yet.
 
-2. Apply the migration (PowerShell):
-
-   ```powershell
-   Get-Content -Raw .\migrations\001_create_jobs.sql |
-     docker compose exec -T postgres psql -U goflow -d goflow
-   ```
-
-   In bash: `docker compose exec -T postgres psql -U goflow -d goflow < migrations/001_create_jobs.sql`.
-
-   The migration is idempotent, so you can run it again safely.
-
-3. Create a local `.env` from the example (PowerShell):
+2. Create a local `.env` from the example (PowerShell):
 
    ```powershell
    Copy-Item .env.example .env
    ```
 
-4. Start GoFlow:
+3. Start GoFlow:
 
    ```powershell
    go run ./cmd/goflow
    ```
+
+   GoFlow creates and updates its tables on startup. See [Migrations](#migrations).
+
+### Migrations
+
+The SQL files in [migrations/](migrations/) are compiled into the binary. Each time GoFlow opens PostgreSQL, it applies every file in name order, in one transaction. A PostgreSQL advisory lock makes processes that start at the same moment take turns. You don't need to run `psql`.
+
+All files run on every startup, so each one must be idempotent: use `CREATE ... IF NOT EXISTS`, `ADD COLUMN IF NOT EXISTS`, and so on. Name new files with the next number, such as `002_add_priority.sql`.
+
+The database user in `GOFLOW_DSN` needs permission to create and alter tables.
 
 ## Configuration
 
@@ -159,12 +158,12 @@ curl -X POST localhost:8080/jobs \
 | `goflow` | the application (`.env`) |
 | `goflow-test` | the PostgreSQL integration tests (`.env.test`) |
 
-Docker Compose creates only `goflow`. Create the test database and apply the migration to it once (PowerShell):
+Docker Compose creates both databases when it first creates the `postgres_data` volume ([docker/initdb/](docker/initdb/)). GoFlow and the integration tests create the tables themselves.
+
+If your volume existed before this script was added, `goflow-test` won't exist yet. Create it once:
 
 ```powershell
 docker compose exec -T postgres psql -U goflow -d goflow -c 'CREATE DATABASE "goflow-test";'
-Get-Content -Raw .\migrations\001_create_jobs.sql |
-  docker compose exec -T postgres psql -U goflow -d goflow-test
 ```
 
 To delete all jobs but keep the tables:
@@ -174,7 +173,7 @@ docker compose exec -T postgres psql -U goflow -d goflow -c "TRUNCATE jobs;"
 docker compose exec -T postgres psql -U goflow -d goflow-test -c "TRUNCATE jobs;"
 ```
 
-To delete both databases and all their data, run `docker compose down -v`. After that, repeat the setup steps.
+To delete both databases and all their data, run `docker compose down -v`. The next `docker compose up -d postgres` creates them again, empty.
 
 ## PostgreSQL integration tests
 
@@ -219,6 +218,6 @@ In VS Code, [.vscode/settings.json](.vscode/settings.json) formats and organizes
 
 - The API and the workers run in the same process. To scale out, run more GoFlow processes against the same PostgreSQL database.
 - Docker Compose runs only PostgreSQL, not GoFlow itself.
-- Migrations are applied by hand. Nothing runs them at startup.
+- Migrations have no version tracking. Every file runs on every startup, so each one must be idempotent. Some statements, such as replacing `jobs_status_check`, briefly lock the `jobs` table while a process starts.
 - Workers find new jobs by polling every 500 ms, so a job can wait up to 500 ms before it starts.
 - The in-memory store checks the lease owner and expiry, but not the attempt number. Use PostgreSQL for anything that runs more than one process.
