@@ -1,32 +1,76 @@
 # GoFlow
 
-GoFlow is a small distributed job execution engine built in Go. The API accepts job submissions and reports job state; workers claim jobs from a shared store, run them, and record the result. PostgreSQL is both the job store and the coordination point between workers.
+GoFlow is a small distributed job execution engine built in Go. The API accepts job submissions and reports job state. Workers claim jobs from a shared store, run them, and record the result. PostgreSQL is both the job store and the coordination point between workers, so any number of GoFlow processes can share one database.
 
 ## Features
 
 - Submit and inspect jobs through a small HTTP API
 - Store jobs in memory or in PostgreSQL
-- Run a configurable number of in-process workers that poll the shared store
+- Run a configurable number of workers that poll the shared store
 - Claim jobs atomically with `FOR UPDATE SKIP LOCKED`, so concurrent workers never take the same job
 - Hold each claim with a renewable lease, and recover jobs whose worker stopped renewing
-- Reject completions from a worker that no longer holds the lease
-- Retry failed jobs with exponential backoff and move them to `dead_letter` after the last attempt
+- Reject late writes from a worker that lost its lease, using the attempt number as a fencing token
+- Retry failed jobs with exponential backoff, and move them to `dead_letter` after the last attempt
+- Shut down gracefully on `SIGINT`/`SIGTERM`
 - Support `sleep` and `compute` workloads
 
-## How it works
+## Architecture
 
-Workers claim pending jobs from the store every 500 ms. Each claim takes a 30-second lease, which the worker renews every 10 seconds while the job runs. If a worker crashes or stalls, its lease expires and the recovery loop puts the job back to `pending`.
-
-A failed or expired job is retried after 1 s, 2 s, 4 s, 8 s, and then 16 s at most. After `max_attempts` (3 by default) it moves to `dead_letter`.
-
+```mermaid
+flowchart LR
+    client([Client]) -->|HTTP| api[API handler]
+    subgraph proc[GoFlow process]
+        api --> svc[job.Service]
+        workers[Workers ×N] --> svc
+        recovery[Recovery loop] --> svc
+        svc --> store{{JobStore}}
+    end
+    store --> mem[(In-memory)]
+    store --> pg[(PostgreSQL)]
 ```
-pending ──claim──► running ──ok──► succeeded
-   ▲                  │
-   └──retry (backoff)─┤ fail / lease expired
-                      └── attempts ≥ max ──► dead_letter
+
+| Package | Responsibility |
+|---|---|
+| [cmd/goflow](cmd/goflow/main.go) | Loads config, picks the store, and starts the HTTP server and workers |
+| [internal/api](internal/api/handler.go) | HTTP routes for submitting and reading jobs |
+| [internal/job](internal/job/) | `Job` model, state transitions, retry policy, `Service`, and job execution |
+| [internal/store](internal/store/) | `JobStore` implementations: in-memory and PostgreSQL |
+| [internal/worker](internal/worker/poller.go) | Polling workers, lease renewal, and the recovery loop |
+
+The state transitions in [internal/job/transitions.go](internal/job/transitions.go) are pure functions. Both stores use them, so retry and dead-letter rules live in one place.
+
+### Job lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> pending: POST /jobs
+    pending --> running: claim (attempt + 1, lease 30 s)
+    running --> running: renew lease (every 10 s)
+    running --> succeeded: job finished
+    running --> pending: failed or lease expired, attempts left
+    running --> dead_letter: failed or lease expired, no attempts left
+    succeeded --> [*]
+    dead_letter --> [*]
 ```
 
-The API and the workers currently run in the same process.
+1. **Claim.** Every 500 ms, each idle worker claims the oldest `pending` job whose retry time has passed. The claim sets the job to `running`, takes a 30-second lease, and increments `attempt_count`. All of this happens in one SQL statement, using `FOR UPDATE SKIP LOCKED`.
+2. **Renew.** While the job runs, the worker extends its lease every 10 seconds.
+3. **Finish.** The worker records the result. The write succeeds only if the worker still holds the lease (see below).
+4. **Recover.** A recovery loop finds `running` jobs whose lease has passed, which means the worker crashed or stalled, and treats them as failed attempts.
+5. **Retry or dead-letter.** A failed attempt is retried after 1 s, 2 s, 4 s, 8 s, and then 16 s at most. After `max_attempts` (3 by default) the job moves to `dead_letter`.
+
+### Leases and fencing
+
+A lease alone can't stop a stalled worker from writing late. The worker may wake up after its lease has expired and the job has been given to another worker. GoFlow guards every status update with a conditional `UPDATE`. The row changes only if all of these still hold:
+
+- the job is `running`;
+- `lease_owner` matches the writer;
+- `attempt_count` matches the attempt the writer claimed (the fencing token);
+- the lease has not expired.
+
+If no row matches, the write is rejected and the current holder's work is kept.
+
+Each worker's lease owner ID is `<hostname>-<uuid>-<index>`. The ID is unique per process, so it stays unique across containers, which all run as PID 1.
 
 ## Quick start
 
@@ -36,7 +80,13 @@ Run the unit tests (no database needed):
 go test ./...
 ```
 
-GoFlow uses in-memory storage when `GOFLOW_DSN` is unset, so `go run ./cmd/goflow` works without a database.
+GoFlow uses in-memory storage when `GOFLOW_DSN` is unset, so this works without a database:
+
+```bash
+go run ./cmd/goflow
+```
+
+GoFlow listens on `:8080`.
 
 ### With PostgreSQL
 
@@ -46,39 +96,30 @@ GoFlow uses in-memory storage when `GOFLOW_DSN` is unset, so `go run ./cmd/goflo
    docker compose up -d postgres
    ```
 
-   On the first start, the databases are created automatically (see [Databases](#databases)).
+   This creates the `goflow` database, but no tables.
 
-2. Create a local `.env` from the example (PowerShell):
+2. Apply the migration (PowerShell):
+
+   ```powershell
+   Get-Content -Raw .\migrations\001_create_jobs.sql |
+     docker compose exec -T postgres psql -U goflow -d goflow
+   ```
+
+   In bash: `docker compose exec -T postgres psql -U goflow -d goflow < migrations/001_create_jobs.sql`.
+
+   The migration is idempotent, so you can run it again safely.
+
+3. Create a local `.env` from the example (PowerShell):
 
    ```powershell
    Copy-Item .env.example .env
    ```
 
-3. Start GoFlow:
+4. Start GoFlow:
 
    ```powershell
    go run ./cmd/goflow
    ```
-
-GoFlow listens on `:8080`.
-
-## Formatting and linting
-
-[golangci-lint](https://golangci-lint.run) formats the code (gofmt, goimports) and runs the linters configured in [.golangci.yml](.golangci.yml). Set it up once per clone:
-
-```bash
-make tools   # install golangci-lint
-make hooks   # format and lint staged Go files before each commit
-```
-
-| Command | What it does |
-|---|---|
-| `make fmt` | Rewrite every Go file in the standard format |
-| `make lint` | Report formatting and lint problems |
-| `make lint-fix` | Apply the fixes the linters can make |
-| `make check` | Lint, then run the tests |
-
-In VS Code, [.vscode/settings.json](.vscode/settings.json) formats and organizes imports on save. [.gitattributes](.gitattributes) and [.editorconfig](.editorconfig) keep LF line endings and the same indentation on every OS.
 
 ## Configuration
 
@@ -113,14 +154,12 @@ curl -X POST localhost:8080/jobs \
 
 ## Databases
 
-On the first start (empty `postgres_data` volume), [scripts/init-db.sh](scripts/init-db.sh) creates two databases and applies every migration in `migrations/` to both:
-
 | Database | Used by |
 |---|---|
 | `goflow` | the application (`.env`) |
-| `goflow-test` | the integration tests (`.env.test`) |
+| `goflow-test` | the PostgreSQL integration tests (`.env.test`) |
 
-The init script does not run again on an existing volume. If your volume was created before this script existed, create the test database once by hand (PowerShell):
+Docker Compose creates only `goflow`. Create the test database and apply the migration to it once (PowerShell):
 
 ```powershell
 docker compose exec -T postgres psql -U goflow -d goflow -c 'CREATE DATABASE "goflow-test";'
@@ -135,11 +174,11 @@ docker compose exec -T postgres psql -U goflow -d goflow -c "TRUNCATE jobs;"
 docker compose exec -T postgres psql -U goflow -d goflow-test -c "TRUNCATE jobs;"
 ```
 
-To rebuild both databases from scratch, run `docker compose down -v` and start again. This deletes all local data.
+To delete both databases and all their data, run `docker compose down -v`. After that, repeat the setup steps.
 
 ## PostgreSQL integration tests
 
-The PostgreSQL integration tests read `GOFLOW_DSN` from `.env.test` (not `.env`). Keep this file local and point it at the `goflow-test` database; never point it at the application's or production database. The tests create and delete jobs, and recover every expired job in that database. They are skipped when `.env.test` is absent.
+The PostgreSQL integration tests read `GOFLOW_DSN` from `.env.test` (not `.env`). Keep this file local and point it at the `goflow-test` database. Never point it at the application's database or a production database: the tests create and delete jobs, and they recover every expired job in the database they use. The tests are skipped when `.env.test` is absent.
 
 Create `.env.test` in the repository root:
 
@@ -153,11 +192,33 @@ GOFLOW_DSN=host=localhost port=5432 user=goflow password=goflow dbname=goflow-te
 go test ./internal/store -run "TestPostgres" -count=1 -v
 ```
 
-The tests cover stale completions:
+The tests cover stale writes:
 
-- `TestPostgresRejectsStatusUpdateWithExpiredLeaseBeforeRecovery` expires a lease before recovery and verifies PostgreSQL rejects the old holder's update.
-- `TestPostgresRejectsStaleWriteFromEarlierAttemptWithSameLeaseOwner` has a second claim reuse the same lease owner and verifies the earlier attempt cannot finish the job.
+- `TestPostgresRejectsStatusUpdateWithExpiredLeaseBeforeRecovery` lets a lease expire before recovery runs, and checks that PostgreSQL rejects the old holder's update.
+- `TestPostgresRejectsStaleWriteFromEarlierAttemptWithSameLeaseOwner` has a second claim reuse the same lease owner. It checks that the earlier attempt can't finish the job, but the current attempt can.
 
-## Known issues
+## Formatting and linting
 
-- **Stale writes from a reused lease owner are accepted.** Worker IDs are built from the process ID and worker index (`goflow-<pid>-<n>`). In containers GoFlow runs as PID 1, so worker IDs repeat across containers. Status updates check only the lease owner, not the attempt, so a stalled worker can finish a job that another container has already reclaimed. `TestPostgresRejectsStaleWriteFromEarlierAttemptWithSameLeaseOwner` reproduces this and fails until the fix lands: use `attempt_count` as a fencing token and make worker IDs unique.
+[golangci-lint](https://golangci-lint.run) formats the code (gofmt, goimports) and runs the linters configured in [.golangci.yml](.golangci.yml). Set it up once per clone:
+
+```bash
+make tools   # install golangci-lint
+make hooks   # format and lint staged Go files before each commit
+```
+
+| Command | What it does |
+|---|---|
+| `make fmt` | Rewrite every Go file in the standard format |
+| `make lint` | Report formatting and lint problems |
+| `make lint-fix` | Apply the fixes the linters can make |
+| `make check` | Lint, then run the tests |
+
+In VS Code, [.vscode/settings.json](.vscode/settings.json) formats and organizes imports on save. [.gitattributes](.gitattributes) and [.editorconfig](.editorconfig) keep LF line endings and the same indentation on every OS.
+
+## Limitations
+
+- The API and the workers run in the same process. To scale out, run more GoFlow processes against the same PostgreSQL database.
+- Docker Compose runs only PostgreSQL, not GoFlow itself.
+- Migrations are applied by hand. Nothing runs them at startup.
+- Workers find new jobs by polling every 500 ms, so a job can wait up to 500 ms before it starts.
+- The in-memory store checks the lease owner and expiry, but not the attempt number. Use PostgreSQL for anything that runs more than one process.
