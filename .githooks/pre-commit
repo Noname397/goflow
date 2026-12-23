@@ -1,0 +1,19 @@
+#!/bin/sh
+# Format staged Go files and run the linter before each commit.
+# Enable once per clone with: make hooks
+files=$(git diff --cached --name-only --diff-filter=ACM -- '*.go')
+[ -z "$files" ] && exit 0
+
+if ! command -v golangci-lint >/dev/null 2>&1; then
+  echo "pre-commit: golangci-lint not found; run 'make tools'" >&2
+  exit 1
+fi
+
+# Fix formatting in place and re-stage the formatted files.
+golangci-lint fmt $files || exit 1
+git add $files
+
+golangci-lint run ./... || {
+  echo "pre-commit: lint failed; fix the issues above or commit with --no-verify" >&2
+  exit 1
+}

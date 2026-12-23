@@ -1,0 +1,18 @@
+{
+  "[go]": {
+    "editor.formatOnSave": true,
+    "editor.codeActionsOnSave": {
+      "source.organizeImports": "explicit"
+    },
+    "editor.insertSpaces": false,
+    "editor.tabSize": 4
+  },
+  "files.eol": "\n",
+  "files.insertFinalNewline": true,
+  "files.trimTrailingWhitespace": true,
+  "go.lintTool": "golangci-lint-v2",
+  "go.lintOnSave": "package",
+  "gopls": {
+    "formatting.local": "goflow"
+  }
+}

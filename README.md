@@ -62,6 +62,24 @@ GoFlow uses in-memory storage when `GOFLOW_DSN` is unset, so `go run ./cmd/goflo
 
 GoFlow listens on `:8080`.
 
+## Formatting and linting
+
+[golangci-lint](https://golangci-lint.run) formats the code (gofmt, goimports) and runs the linters configured in [.golangci.yml](.golangci.yml). Set it up once per clone:
+
+```bash
+make tools   # install golangci-lint
+make hooks   # format and lint staged Go files before each commit
+```
+
+| Command | What it does |
+|---|---|
+| `make fmt` | Rewrite every Go file in the standard format |
+| `make lint` | Report formatting and lint problems |
+| `make lint-fix` | Apply the fixes the linters can make |
+| `make check` | Lint, then run the tests |
+
+In VS Code, [.vscode/settings.json](.vscode/settings.json) formats and organizes imports on save. [.gitattributes](.gitattributes) and [.editorconfig](.editorconfig) keep LF line endings and the same indentation on every OS.
+
 ## Configuration
 
 | Variable | Default | Description |

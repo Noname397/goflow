@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -172,7 +173,7 @@ func (s *PostgresStore) ClaimPending(ctx context.Context, leaseOwner string, lea
 	}
 
 	j, err := scanJob(s.db.QueryRowContext(ctx, claimPendingJobQuery, leaseOwner, leaseDuration.String()))
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		return job.Job{}, false, nil
 	}
 	if err != nil {
@@ -190,7 +191,7 @@ func (s *PostgresStore) RenewLease(ctx context.Context, j job.Job, leaseDuration
 	}
 	var leaseUntil sql.NullTime
 	err := s.db.QueryRowContext(ctx, renewJobLeaseQuery, leaseDuration.String(), j.ID, j.LeaseOwner).Scan(&leaseUntil)
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		return job.Job{}, fmt.Errorf("job %s lease is no longer owned by %s", j.ID, j.LeaseOwner)
 	}
 	if err != nil {
@@ -211,36 +212,10 @@ func (s *PostgresStore) RecoverExpired(ctx context.Context) ([]job.Job, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }() // no-op after Commit
 
-	rows, err := tx.QueryContext(ctx, recoverExpiredJobsQuery)
+	expired, err := selectExpired(ctx, tx)
 	if err != nil {
-		return nil, err
-	}
-
-	type expiredJob struct {
-		job        job.Job
-		leaseOwner string
-	}
-	var expired []expiredJob
-	for rows.Next() {
-		var now time.Time
-		j, err := scanJob(rows, &now)
-		if err != nil {
-			_ = rows.Close()
-			return nil, err
-		}
-		owner := j.LeaseOwner
-		expired = append(expired, expiredJob{
-			job:        j.AfterLeaseExpiry(now.UTC()),
-			leaseOwner: owner,
-		})
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return nil, err
-	}
-	if err := rows.Close(); err != nil {
 		return nil, err
 	}
 
@@ -259,6 +234,35 @@ func (s *PostgresStore) RecoverExpired(ctx context.Context) ([]job.Job, error) {
 		return nil, err
 	}
 	return recovered, nil
+}
+
+type expiredJob struct {
+	job        job.Job
+	leaseOwner string
+}
+
+// selectExpired locks running jobs whose lease has passed and returns each
+// one in its recovered state, paired with the owner whose lease expired.
+func selectExpired(ctx context.Context, tx *sql.Tx) ([]expiredJob, error) {
+	rows, err := tx.QueryContext(ctx, recoverExpiredJobsQuery)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var expired []expiredJob
+	for rows.Next() {
+		var now time.Time
+		j, err := scanJob(rows, &now)
+		if err != nil {
+			return nil, err
+		}
+		expired = append(expired, expiredJob{
+			job:        j.AfterLeaseExpiry(now.UTC()),
+			leaseOwner: j.LeaseOwner,
+		})
+	}
+	return expired, rows.Err()
 }
 
 func (s *PostgresStore) Close() error {

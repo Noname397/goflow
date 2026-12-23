@@ -21,10 +21,17 @@ import (
 )
 
 func main() {
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
+}
+
+// run holds the program so deferred cleanup runs before main exits on error.
+func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := godotenv.Load(); err != nil && !errors.Is(err, os.ErrNotExist) {
-		log.Fatalf("load .env: %v", err)
+		return fmt.Errorf("load .env: %w", err)
 	}
 	dbDSN := os.Getenv("GOFLOW_DSN")
 
@@ -32,7 +39,7 @@ func main() {
 	if dbDSN != "" {
 		pg, err := store.OpenPostgres(ctx, dbDSN)
 		if err != nil {
-			log.Fatalf("connect to postgres: %v", err)
+			return fmt.Errorf("connect to postgres: %w", err)
 		}
 		defer pg.Close()
 		s = job.NewService(pg)
@@ -70,7 +77,7 @@ func main() {
 	select {
 	case <-ctx.Done():
 	case err := <-serverErr:
-		if err != nil && err != http.ErrServerClosed {
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Printf("http server error: %v", err)
 		}
 		stop()
@@ -82,6 +89,7 @@ func main() {
 		log.Printf("shutdown error: %v", err)
 	}
 	<-pollingDone
+	return nil
 }
 
 func workerCount() int {

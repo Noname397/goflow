@@ -1,0 +1,5 @@
+# Store and check out text files with LF so gofmt and diffs agree on every OS.
+* text=auto eol=lf
+*.go text eol=lf
+*.sql text eol=lf
+*.sh text eol=lf
