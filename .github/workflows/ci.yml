@@ -34,3 +34,17 @@ jobs:
     - name: Build
       run: go build -v ./...
 
+  # Postgres tests skip themselves here because .env.test is absent.
+  unit-test:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v5
+
+    - name: Set up Go
+      uses: actions/setup-go@v6
+      with:
+        go-version: '1.27.x'
+
+    - name: Test
+      run: go test -race -count=1 -v ./...
+
