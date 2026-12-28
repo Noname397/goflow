@@ -1,7 +1,9 @@
 package job
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -9,8 +11,13 @@ import (
 	"time"
 )
 
+// ErrIdempotencyConflict means a key was reused for a different request.
+var ErrIdempotencyConflict = errors.New("idempotency key was already used for a different request")
+
 // JobStore persists job records and exposes a minimal lifecycle API.
 type JobStore interface {
+	// Create saves job. If its idempotency key is already taken, Create saves
+	// nothing and returns the job that holds the key.
 	Create(ctx context.Context, job Job) (Job, error)
 	GetByID(ctx context.Context, id string) (Job, error)
 	List(ctx context.Context, status ...JobStatus) ([]Job, error)
@@ -30,17 +37,57 @@ func NewService(store JobStore) *Service {
 }
 
 func (s *Service) Submit(ctx context.Context, jobType string, payload map[string]any) (Job, error) {
+	job, _, err := s.SubmitWithKey(ctx, "", jobType, payload)
+	return job, err
+}
+
+// SubmitWithKey submits a job at most once per key; an empty key always creates
+// a job. The bool is false when the returned job came from an earlier submission.
+// Reusing a key for a different type or payload returns ErrIdempotencyConflict.
+func (s *Service) SubmitWithKey(ctx context.Context, key, jobType string, payload map[string]any) (Job, bool, error) {
 	if s == nil {
-		return Job{}, errors.New("job service is nil")
+		return Job{}, false, errors.New("job service is nil")
 	}
 	newJob, err := NewJob(jobType, payload)
 	if err != nil {
-		return Job{}, err
+		return Job{}, false, err
 	}
+	newJob.IdempotencyKey = key
 	if s.store == nil {
-		return newJob, nil
+		return newJob, true, nil
 	}
-	return s.store.Create(ctx, newJob)
+	saved, err := s.store.Create(ctx, newJob)
+	if err != nil {
+		return Job{}, false, err
+	}
+	if saved.ID == newJob.ID {
+		return saved, true, nil
+	}
+	same, err := sameRequest(saved, newJob)
+	if err != nil {
+		return Job{}, false, err
+	}
+	if !same {
+		return Job{}, false, ErrIdempotencyConflict
+	}
+	return saved, false, nil
+}
+
+// sameRequest compares payloads as JSON because a payload read back from
+// PostgreSQL has float64 numbers whatever Go type was submitted.
+func sameRequest(a, b Job) (bool, error) {
+	if a.Type != b.Type {
+		return false, nil
+	}
+	aPayload, err := json.Marshal(a.Payload)
+	if err != nil {
+		return false, err
+	}
+	bPayload, err := json.Marshal(b.Payload)
+	if err != nil {
+		return false, err
+	}
+	return bytes.Equal(aPayload, bPayload), nil
 }
 
 func (s *Service) GetByID(ctx context.Context, id string) (Job, error) {

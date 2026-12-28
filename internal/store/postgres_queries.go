@@ -3,26 +3,34 @@ package store
 const createJobQuery = `
     INSERT INTO jobs (
         id, type, payload, status, result, error_message, created_at, started_at, completed_at,
-        lease_owner, lease_until, attempt_count, max_attempts, last_error, next_retry_at
-    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`
+        lease_owner, lease_until, attempt_count, max_attempts, last_error, next_retry_at,
+        idempotency_key
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+    ON CONFLICT (idempotency_key) DO NOTHING`
 
 const getJobByIDQuery = `
     SELECT id, type, payload, status, result, error_message,
         created_at, started_at, completed_at, lease_owner, lease_until,
-        attempt_count, max_attempts, last_error, next_retry_at
+        attempt_count, max_attempts, last_error, next_retry_at, idempotency_key
     FROM jobs WHERE id = $1`
+
+const getJobByKeyQuery = `
+    SELECT id, type, payload, status, result, error_message,
+        created_at, started_at, completed_at, lease_owner, lease_until,
+        attempt_count, max_attempts, last_error, next_retry_at, idempotency_key
+    FROM jobs WHERE idempotency_key = $1`
 
 const listJobsQuery = `
     SELECT id, type, payload, status, result, error_message,
         created_at, started_at, completed_at, lease_owner, lease_until,
-        attempt_count, max_attempts, last_error, next_retry_at
+        attempt_count, max_attempts, last_error, next_retry_at, idempotency_key
     FROM jobs
     ORDER BY created_at DESC`
 
 const listJobsByStatusQuery = `
     SELECT id, type, payload, status, result, error_message,
         created_at, started_at, completed_at, lease_owner, lease_until,
-        attempt_count, max_attempts, last_error, next_retry_at
+        attempt_count, max_attempts, last_error, next_retry_at, idempotency_key
     FROM jobs
     WHERE status = $1
     ORDER BY created_at DESC`
@@ -59,7 +67,7 @@ const claimPendingJobQuery = `
     WHERE j.id = candidate.id
     RETURNING j.id, j.type, j.payload, j.status, j.result, j.error_message,
         j.created_at, j.started_at, j.completed_at, j.lease_owner, j.lease_until,
-        j.attempt_count, j.max_attempts, j.last_error, j.next_retry_at`
+        j.attempt_count, j.max_attempts, j.last_error, j.next_retry_at, j.idempotency_key`
 
 const renewJobLeaseQuery = `
     UPDATE jobs
@@ -70,7 +78,7 @@ const renewJobLeaseQuery = `
 const recoverExpiredJobsQuery = `
     SELECT id, type, payload, status, result, error_message,
         created_at, started_at, completed_at, lease_owner, lease_until,
-        attempt_count, max_attempts, last_error, next_retry_at, NOW()
+        attempt_count, max_attempts, last_error, next_retry_at, idempotency_key, NOW()
     FROM jobs
     WHERE status = 'running'
         AND lease_until IS NOT NULL

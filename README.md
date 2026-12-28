@@ -5,6 +5,7 @@ GoFlow is a small distributed job execution engine built in Go. The API accepts 
 ## Features
 
 - Submit and inspect jobs through a small HTTP API
+- Retry a submission safely with an `Idempotency-Key` header
 - Store jobs in memory or in PostgreSQL
 - Run a configurable number of workers that poll the shared store
 - Claim jobs atomically with `FOR UPDATE SKIP LOCKED`, so concurrent workers never take the same job
@@ -116,7 +117,7 @@ GoFlow listens on `:8080`.
 
 The SQL files in [migrations/](migrations/) are compiled into the binary. Each time GoFlow opens PostgreSQL, it applies every file in name order, in one transaction. A PostgreSQL advisory lock makes processes that start at the same moment take turns. You don't need to run `psql`.
 
-All files run on every startup, so each one must be idempotent: use `CREATE ... IF NOT EXISTS`, `ADD COLUMN IF NOT EXISTS`, and so on. Name new files with the next number, such as `002_add_priority.sql`.
+All files run on every startup, so each one must be idempotent: use `CREATE ... IF NOT EXISTS`, `ADD COLUMN IF NOT EXISTS`, and so on. Name new files with the next number, such as `003_add_priority.sql`.
 
 The database user in `GOFLOW_DSN` needs permission to create and alter tables.
 
@@ -150,6 +151,28 @@ curl -X POST localhost:8080/jobs \
 |---|---|---|
 | `sleep` | `{"duration_ms": 500}` | Waits for the given time |
 | `compute` | `{"value": 20}` | Fibonacci number of `value` (capped at 40) |
+
+### Safe retries
+
+If a `POST /jobs` response is lost, the client can't tell whether the job was saved. To retry without creating a second job, send an `Idempotency-Key` header and reuse the same value for every retry of that submission:
+
+```bash
+curl -X POST localhost:8080/jobs \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: 5f0c2b1e-report-42" \
+  -d '{"type": "compute", "payload": {"value": 20}}'
+```
+
+| Request | Response |
+|---|---|
+| No key, or a new key | `201` and a new job |
+| Known key, same type and payload | `200` and the existing job in its current state |
+| Known key, different type or payload | `409` |
+| Key longer than 255 bytes | `400` |
+
+Keys are shared by all clients and never expire. To run a `dead_letter` job again, submit it with a new key.
+
+The key prevents duplicate submissions, not duplicate execution: a job can still run more than once if its worker crashes or loses its lease.
 
 ## Databases
 
@@ -191,8 +214,10 @@ GOFLOW_DSN=host=localhost port=5432 user=goflow password=goflow dbname=goflow-te
 go test ./internal/store -run "TestPostgres" -count=1 -v
 ```
 
-The tests cover stale writes:
+The tests cover concurrent migrations, idempotency keys and stale writes:
 
+- `TestPostgresIdempotencyKey` submits one key from 20 goroutines at once, and checks that only one job is created and that it keeps its key through its lifecycle.
+- `TestPostgresCreatesSeparateJobsWithoutIdempotencyKey` checks that two submissions without a key create two jobs.
 - `TestPostgresRejectsStatusUpdateWithExpiredLeaseBeforeRecovery` lets a lease expire before recovery runs, and checks that PostgreSQL rejects the old holder's update.
 - `TestPostgresRejectsStaleWriteFromEarlierAttemptWithSameLeaseOwner` has a second claim reuse the same lease owner. It checks that the earlier attempt can't finish the job, but the current attempt can.
 
