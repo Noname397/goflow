@@ -126,7 +126,7 @@ The database user in `GOFLOW_DSN` needs permission to create and alter tables.
 | Variable | Default | Description |
 |---|---|---|
 | `GOFLOW_DSN` | unset (in-memory storage) | PostgreSQL connection string |
-| `GOFLOW_WORKERS` | `4` | Number of worker goroutines |
+| `GOFLOW_WORKERS` | `8` | Number of worker goroutines |
 
 Settings are loaded from `.env` in the current directory. Variables already set in the process environment take precedence.
 

@@ -95,11 +95,11 @@ func run() error {
 func workerCount() int {
 	value := os.Getenv("GOFLOW_WORKERS")
 	if value == "" {
-		return 4
+		return 8
 	}
 	count, err := strconv.Atoi(value)
 	if err != nil || count <= 0 {
-		return 4
+		return 8
 	}
 	return count
 }

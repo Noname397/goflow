@@ -66,7 +66,7 @@ This is the core of the project; keep both stores consistent with it.
 ## Environment and tests
 
 - `GOFLOW_DSN`: Postgres DSN. If unset, GoFlow uses the in-memory store. See [.env.example](.env.example).
-- `GOFLOW_WORKERS`: number of workers; default 4, and invalid values fall back to 4.
+- `GOFLOW_WORKERS`: number of workers; default 8, and invalid values fall back to 8.
 - `.env` and `.env.test` are gitignored. Postgres tests read `GOFLOW_DSN` from `.env.test` in the repo root, and **skip** if that file is absent. That DSN must point at the `goflow-test` database, never the app database, because the tests recover *every* expired job in it.
 - `TestMemoryStorePersistsJobs` lives in `postgres_test.go`, not `memory_test.go`.
 

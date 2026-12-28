@@ -14,6 +14,11 @@ import (
 	_ "github.com/lib/pq"
 )
 
+// maxOpenConns caps the pool shared by the API and the workers. Without a cap, a
+// burst of requests uses up the server's connections (100 by default), and
+// workers can no longer save results before their leases expire.
+const maxOpenConns = 25
+
 // PostgresStore persists jobs in PostgreSQL.
 type PostgresStore struct {
 	db *sql.DB
@@ -27,6 +32,8 @@ func OpenPostgres(ctx context.Context, dsn string) (*PostgresStore, error) {
 	if err != nil {
 		return nil, err
 	}
+	db.SetMaxOpenConns(maxOpenConns)
+	db.SetMaxIdleConns(maxOpenConns)
 	if err := db.PingContext(ctx); err != nil {
 		_ = db.Close()
 		return nil, err
