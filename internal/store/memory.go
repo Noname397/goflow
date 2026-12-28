@@ -14,10 +14,11 @@ import (
 type MemoryStore struct {
 	mu   sync.RWMutex
 	jobs map[string]job.Job
+	keys map[string]string // idempotency key -> job ID
 }
 
 func NewMemoryStore() *MemoryStore {
-	return &MemoryStore{jobs: make(map[string]job.Job)}
+	return &MemoryStore{jobs: make(map[string]job.Job), keys: make(map[string]string)}
 }
 
 func (s *MemoryStore) Create(ctx context.Context, j job.Job) (job.Job, error) {
@@ -25,6 +26,12 @@ func (s *MemoryStore) Create(ctx context.Context, j job.Job) (job.Job, error) {
 	defer s.mu.Unlock()
 	if _, ok := s.jobs[j.ID]; ok {
 		return job.Job{}, fmt.Errorf("job %s already exists", j.ID)
+	}
+	if j.IdempotencyKey != "" {
+		if id, ok := s.keys[j.IdempotencyKey]; ok {
+			return s.jobs[id], nil
+		}
+		s.keys[j.IdempotencyKey] = j.ID
 	}
 	s.jobs[j.ID] = j
 	return j, nil

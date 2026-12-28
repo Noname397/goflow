@@ -3,11 +3,15 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 
 	"goflow/internal/job"
 )
+
+// maxIdempotencyKeyLength is the longest accepted Idempotency-Key, in bytes.
+const maxIdempotencyKeyLength = 255
 
 // JobRequest defines the payload accepted by the HTTP API.
 type JobRequest struct {
@@ -60,9 +64,24 @@ func (h *Handler) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	created, err := h.service.Submit(r.Context(), req.Type, req.Payload)
+	key := r.Header.Get("Idempotency-Key")
+	if len(key) > maxIdempotencyKeyLength {
+		http.Error(w, "Idempotency-Key is too long", http.StatusBadRequest)
+		return
+	}
+
+	created, isNew, err := h.service.SubmitWithKey(r.Context(), key, req.Type, req.Payload)
+	if errors.Is(err, job.ErrIdempotencyConflict) {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+		return
+	}
+	if !isNew {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(created)
 		return
 	}
 	if h.processor != nil {

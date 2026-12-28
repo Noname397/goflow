@@ -36,6 +36,8 @@ type Job struct {
 	MaxAttempts  int            `json:"max_attempts"`
 	LastError    string         `json:"last_error,omitempty"`
 	NextRetryAt  *time.Time     `json:"next_retry_at,omitempty"`
+	// IdempotencyKey is the optional client key that identifies a submission.
+	IdempotencyKey string `json:"-"`
 }
 
 // NewJob validates and creates a job instance.

@@ -42,12 +42,20 @@ func (s *PostgresStore) Create(ctx context.Context, j job.Job) (job.Job, error) 
 	if s == nil || s.db == nil {
 		return j, nil
 	}
-	_, err := s.db.ExecContext(ctx, createJobQuery,
+	result, err := s.db.ExecContext(ctx, createJobQuery,
 		j.ID, j.Type, payloadToJSON(j.Payload), j.Status, resultToJSON(j.Result), j.ErrorMessage, j.CreatedAt.UTC(), nilTime(j.StartedAt), nilTime(j.CompletedAt),
 		j.LeaseOwner, nilTime(j.LeaseUntil), j.AttemptCount, j.MaxAttempts, j.LastError, nilTime(j.NextRetryAt),
+		sql.NullString{String: j.IdempotencyKey, Valid: j.IdempotencyKey != ""},
 	)
 	if err != nil {
 		return job.Job{}, err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return job.Job{}, err
+	}
+	if affected == 0 {
+		return scanJob(s.db.QueryRowContext(ctx, getJobByKeyQuery, j.IdempotencyKey))
 	}
 	return j, nil
 }
@@ -99,16 +107,19 @@ type rowScanner interface {
 func scanJob(row rowScanner, extra ...any) (job.Job, error) {
 	var j job.Job
 	var payload, result []byte
+	var idempotencyKey sql.NullString
 	var createdAt, startedAt, completedAt, leaseUntil, nextRetryAt sql.NullTime
 	dest := []any{
 		&j.ID, &j.Type, &payload, &j.Status, &result, &j.ErrorMessage,
 		&createdAt, &startedAt, &completedAt, &j.LeaseOwner, &leaseUntil,
 		&j.AttemptCount, &j.MaxAttempts, &j.LastError, &nextRetryAt,
+		&idempotencyKey,
 	}
 	dest = append(dest, extra...)
 	if err := row.Scan(dest...); err != nil {
 		return job.Job{}, err
 	}
+	j.IdempotencyKey = idempotencyKey.String
 	j.Payload = parsePayload(payload)
 	j.Result = parseResult(result)
 	if createdAt.Valid {
